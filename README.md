@@ -49,6 +49,15 @@ proyecto_final/
 
 ## How to Run
 
+### Requirements
+
+- Python 3.10 or newer
+- About 10 GB of free RAM while the chatbot is running
+- About 7 GB of disk space for the models, which are downloaded only on the first run
+- Internet connection on the first run (later runs work offline)
+
+The run scripts create a virtual environment, install the dependencies, download the models, build the knowledge base and start the server. The first run can take several minutes.
+
 ### Linux / macOS
 
 ```bash
