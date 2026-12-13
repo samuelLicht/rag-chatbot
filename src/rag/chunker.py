@@ -16,17 +16,178 @@ class Chunk:
     validation_notes: list[str]
 
 
+    title: str = ""
+
+
 @dataclass
 class ChunkingConfig:
     min_words: int = 35
     target_words: int = 140
     max_words: int = 240
     overlap_sentences: int = 0
+    # Section mode: one chunk per titled section, split only when it is too long.
+    section_max_words: int = 180
+
+
+# Sections that are instructions for the chatbot, not knowledge for users.
+# The pipeline already applies these rules in code, so they are not indexed.
+META_SECTION_TITLES = {
+    "TONO DEL CHATBOT",
+    "REGLAS DEL CHATBOT",
+    "DONACIONES",
+    "RESPUESTA CUANDO NO HAY INFORMACION",
+    "MENSAJE DE BIENVENIDA",
+    "FRASES CLAVE",
+}
+
+_MARKDOWN_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$")
+_SEPARATOR_RE = re.compile(r"^\s*(-{3,}|\*{3,}|_{3,})\s*$")
 
 
 def build_chunks(text: str, source: str, config: ChunkingConfig | None = None) -> list[Chunk]:
-    """Create semantic chunks that prefer section boundaries over raw size."""
+    """Create chunks for a document.
+
+    Documents written as titled sections (an UPPERCASE title or a markdown
+    heading followed by its text) get exactly one chunk per section, so every
+    embedding talks about a single topic. Other documents (e.g. PDFs without
+    clear titles) fall back to the paragraph-based strategy.
+    """
     config = config or ChunkingConfig()
+    sections = split_sections(text)
+    if len(sections) >= 3:
+        return _build_section_chunks(sections, source, config)
+    return _build_paragraph_chunks(text, source, config)
+
+
+def split_sections(text: str) -> list[tuple[str, str]]:
+    """Split a document into (title, body) pairs.
+
+    A new section starts at a markdown heading, at a short UPPERCASE title line,
+    or after a separator line such as '---'. Markdown headings keep their parent
+    headings in the title (e.g. 'TESTIMONIOS Y EXPERIENCIAS > MENSAJES CLAVE')
+    so two sections with the same name in different documents stay distinct.
+    """
+    lines = clean_text(text).split("\n")
+    sections: list[tuple[str, str]] = []
+    heading_stack: list[tuple[int, str]] = []
+    title = ""
+    body: list[str] = []
+
+    def flush() -> None:
+        body_text = "\n".join(body).strip()
+        if title and body_text:
+            sections.append((title, body_text))
+        body.clear()
+
+    for raw_line in lines:
+        line = raw_line.strip()
+
+        if _SEPARATOR_RE.match(line):
+            flush()
+            title = ""
+            continue
+
+        heading = _MARKDOWN_HEADING_RE.match(line)
+        if heading:
+            flush()
+            level = len(heading.group(1))
+            heading_stack = [(lvl, name) for lvl, name in heading_stack if lvl < level]
+            heading_stack.append((level, heading.group(2).strip()))
+            title = " > ".join(name for _, name in heading_stack)
+            continue
+
+        if _is_title_line(line):
+            flush()
+            # A plain UPPERCASE title closes any markdown sub-heading context,
+            # but stays inside the current top-level markdown document.
+            heading_stack = [(lvl, name) for lvl, name in heading_stack if lvl == 1]
+            title = " > ".join([*(name for _, name in heading_stack), line])
+            continue
+
+        if title:
+            body.append(line)
+
+    flush()
+    return sections
+
+
+def _is_title_line(line: str) -> bool:
+    """A short line written in UPPERCASE, optionally with a note in parentheses."""
+    if not line or len(line) > 80 or line.endswith((".", ":", ",")):
+        return False
+    main = re.sub(r"\s*\(.*\)\s*$", "", line)
+    letters = [ch for ch in main if ch.isalpha()]
+    return len(letters) >= 3 and all(ch.isupper() for ch in letters)
+
+
+def _normalize_title(title: str) -> str:
+    import unicodedata
+
+    last = title.split(">")[-1].strip().upper()
+    last = unicodedata.normalize("NFD", last)
+    return "".join(ch for ch in last if unicodedata.category(ch) != "Mn")
+
+
+def _build_section_chunks(sections: list[tuple[str, str]], source: str, config: ChunkingConfig) -> list[Chunk]:
+    chunks: list[Chunk] = []
+
+    for section_index, (title, body) in enumerate(sections):
+        if _normalize_title(title) in META_SECTION_TITLES:
+            continue
+
+        paragraphs = [
+            _clean_editorial_fragments(p)
+            for p in split_paragraphs(body.replace("\n", "\n\n"))
+        ]
+        paragraphs = [p for p in paragraphs if p and not _is_editorial_paragraph(p)]
+        if not paragraphs:
+            continue
+
+        # Lists ("- item") read better joined on one line each.
+        body_text = "\n".join(paragraphs)
+        for piece in _split_section_body(body_text, config.section_max_words):
+            text = f"{title}\n{piece}".strip()
+            notes = [] if _count_words(piece) >= 3 else ["Section body is very short."]
+            chunks.append(
+                Chunk(
+                    id=f"chunk-{len(chunks) + 1:04d}",
+                    text=text,
+                    source=source,
+                    start_paragraph=section_index,
+                    end_paragraph=section_index,
+                    word_count=_count_words(text),
+                    validation_status="ok" if not notes else "review",
+                    validation_notes=notes,
+                    title=title,
+                )
+            )
+
+    return chunks
+
+
+def _split_section_body(body: str, max_words: int) -> list[str]:
+    """Split a long section by lines/sentences; each piece keeps the section title."""
+    if _count_words(body) <= max_words:
+        return [body]
+
+    units: list[str] = []
+    for line in body.split("\n"):
+        units.extend(_split_sentences(line) if _count_words(line) > max_words else [line])
+
+    pieces: list[str] = []
+    current: list[str] = []
+    for unit in units:
+        if current and _count_words(" ".join([*current, unit])) > max_words:
+            pieces.append("\n".join(current))
+            current = []
+        current.append(unit)
+    if current:
+        pieces.append("\n".join(current))
+    return pieces
+
+
+def _build_paragraph_chunks(text: str, source: str, config: ChunkingConfig) -> list[Chunk]:
+    """Original strategy: semantic chunks that prefer section boundaries over raw size."""
     paragraphs = _prepare_paragraphs(text)
     chunks: list[Chunk] = []
     current: list[str] = []
@@ -105,6 +266,7 @@ def chunk_to_record(chunk: Chunk) -> dict:
         "word_count": chunk.word_count,
         "validation_status": chunk.validation_status,
         "validation_notes": chunk.validation_notes,
+        "title": chunk.title,
     }
 
 

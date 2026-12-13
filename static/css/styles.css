@@ -381,3 +381,9 @@ button { cursor: pointer; }
     .quick-actions { margin-left: 0; }
     .message-bubble { max-width: 88%; }
 }
+
+.message-sources {
+    margin-top: 8px; padding-top: 6px;
+    border-top: 1px solid rgba(123,45,139,.15);
+    font-size: 11px; color: rgba(60,40,70,.65);
+}

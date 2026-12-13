@@ -9,8 +9,34 @@ const messageInput = document.getElementById("messageInput");
 const initialHTML = chatMessages.innerHTML;
 const STORAGE_KEY = "colombiaComparteChatMinimized";
 
-const conversationHistory = [];
-const MAX_HISTORY_TURNS = 5;
+// La conversación se guarda en sessionStorage para que el bot la recuerde
+// aunque la página se recargue. Se borra al cerrar la pestaña o con "Limpiar".
+const HISTORY_STORAGE_KEY = "colombiaComparteChatHistory";
+const MAX_HISTORY_TURNS = 10;      // intercambios que se envían al servidor
+const MAX_STORED_MESSAGES = 60;    // mensajes que se conservan en la sesión
+const conversationHistory = loadHistory();
+
+function loadHistory() {
+    try {
+        const saved = JSON.parse(sessionStorage.getItem(HISTORY_STORAGE_KEY) || "[]");
+        return Array.isArray(saved)
+            ? saved.filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
+            : [];
+    } catch (error) {
+        return [];
+    }
+}
+
+function saveHistory() {
+    if (conversationHistory.length > MAX_STORED_MESSAGES) {
+        conversationHistory.splice(0, conversationHistory.length - MAX_STORED_MESSAGES);
+    }
+    try {
+        sessionStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(conversationHistory));
+    } catch (error) {
+        console.warn("No se pudo guardar el historial del chat.", error);
+    }
+}
 
 function scrollToBottom() {
     chatMessages.scrollTop = chatMessages.scrollHeight;
@@ -25,6 +51,15 @@ function escapeHTML(text) {
 function renderBotMessage(text) {
     marked.use({ breaks: true, gfm: true });
     return marked.parse(text || "");
+}
+
+function addSources(row, sources) {
+    if (!Array.isArray(sources) || sources.length === 0) return;
+    const bubble = row.querySelector(".message-bubble");
+    const note = document.createElement("div");
+    note.className = "message-sources";
+    note.textContent = `Fuente: ${sources.join(" · ")}`;
+    bubble.appendChild(note);
 }
 
 function addMessage(text, sender = "bot") {
@@ -120,7 +155,9 @@ async function sendMessage(message) {
     addTyping();
 
     try {
-        const historyToSend = conversationHistory.slice(-(MAX_HISTORY_TURNS * 2));
+        const historyToSend = conversationHistory
+            .slice(-(MAX_HISTORY_TURNS * 2))
+            .map(({ role, content }) => ({ role, content }));
         const response = await fetch("/chat", {
             method: "POST",
             headers: {
@@ -136,9 +173,11 @@ async function sendMessage(message) {
             addMessage(data.answer || "Ocurrió un error al procesar la pregunta.", "bot");
         } else {
             const botAnswer = data.answer || "No recibí respuesta del servidor.";
-            addMessage(botAnswer, "bot");
+            const botRow = addMessage(botAnswer, "bot");
+            addSources(botRow, data.sources);
             conversationHistory.push({ role: "user", content: cleanMessage });
-            conversationHistory.push({ role: "assistant", content: botAnswer });
+            conversationHistory.push({ role: "assistant", content: botAnswer, sources: data.sources || [] });
+            saveHistory();
         }
     } catch (error) {
         removeTyping();
@@ -168,6 +207,7 @@ clearChat.addEventListener("click", () => {
     chatMessages.innerHTML = initialHTML;
     messageInput.value = "";
     conversationHistory.length = 0;
+    sessionStorage.removeItem(HISTORY_STORAGE_KEY);
     messageInput.focus();
     scrollToBottom();
 });
@@ -184,5 +224,17 @@ function restoreWidgetState() {
     }
 }
 
+function restoreConversation() {
+    conversationHistory.forEach((message) => {
+        if (message.role === "user") {
+            addMessage(message.content, "user");
+        } else {
+            const row = addMessage(message.content, "bot");
+            addSources(row, message.sources);
+        }
+    });
+}
+
 restoreWidgetState();
+restoreConversation();
 scrollToBottom();
